@@ -26,7 +26,7 @@ class CursorOverlay(private val ctx: Context, private val onStop: () -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     private var cursor: View? = null
     private var stopBtn: View? = null
-    private val cursorParams = params(touchable = false).apply { width = 120; height = 120 }
+    private val cursorParams = params(touchable = false).apply { width = 160; height = 150 }
     private var x = 100f
     private var y = 300f
 
@@ -70,7 +70,7 @@ class CursorOverlay(private val ctx: Context, private val onStop: () -> Unit) {
     fun moveTo(tx: Float, ty: Float, done: () -> Unit) = main.post {
         val sx = x; val sy = y
         ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 650
+            duration = 340
             interpolator = DecelerateInterpolator()
             addUpdateListener { a ->
                 val t = a.animatedValue as Float
@@ -81,7 +81,7 @@ class CursorOverlay(private val ctx: Context, private val onStop: () -> Unit) {
             }
             start()
         }
-        main.postDelayed({ done() }, 700)
+        main.postDelayed({ done() }, 370)
     }
 
     private class CursorView(ctx: Context) : View(ctx) {
@@ -96,6 +96,8 @@ class CursorOverlay(private val ctx: Context, private val onStop: () -> Unit) {
                 lineTo(92f, 66f); close()
             }
             c.drawPath(p, fill); c.drawPath(p, edge)
+            // وردة نانو الصغيرة بجنب المؤشر، باش تعرف بلي يدي أنا
+            c.drawText("🌹", 92f, 128f, Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 46f })
         }
     }
 }

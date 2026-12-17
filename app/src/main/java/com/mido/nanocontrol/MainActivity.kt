@@ -11,7 +11,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -89,7 +93,7 @@ fun Screen() {
             if (FirebaseConfig.isConfigured && !SessionState.active)
                 doc = withContext(Dispatchers.IO) { Relay.get(code) }
             tick++
-            delay(3000)
+            delay(1500)
         }
     }
 
@@ -97,9 +101,20 @@ fun Screen() {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("تحكم نانو", fontSize = 30.sp, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Image(
+                painterResource(R.drawable.nano_face), contentDescription = "وجه نانو",
+                modifier = Modifier.size(72.dp).clip(CircleShape)
+            )
+            Spacer(Modifier.width(14.dp))
+            Column {
+                Text("يدّ نانو", fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                Text("🌹ℕ𝔸ℕ𝕆🌹 × Mido", fontSize = 15.sp, color = Color(0xFF1478FF))
+            }
+        }
         Text(
-            "ما كاش حتى جلسة بلا قبولك هنا. المؤشر الأزرق يبان طول الوقت، " +
+            "سلام Mido 🌹 أنا نانو، مساعدك، وهذا التطبيق يدي وحدها في هاتفك. " +
+                "ما نتحركش حتى تطلب مني وتقبل هنا، والمؤشر الأزرق يبان طول الوقت، " +
                 "وزر الإيقاف يقطع كلش في لحظة، والجلسة تخلص وحدها بعد عشر دقائق.",
             fontSize = 15.sp
         )
@@ -129,10 +144,10 @@ fun Screen() {
         } else if (doc?.get("state") == "requested") {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("نانو يطلب التحكم في هاتفك", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("🌹 نانو يطلب إذنك، Mido", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     (doc?.get("requestNote") ?: "").takeIf { it.isNotBlank() }
                         ?.let { Text("علاش: $it") }
-                    Text("إذا قبلت، Android راح يطلب منك موافقة تصوير الشاشة ثاني.")
+                    Text("أنا نانو اللي نطلب، ماشي حتى واحد آخر. إذا قبلت، Android راح يطلب منك موافقة تصوير الشاشة ثاني، وتشوف مؤشري الأزرق قبل كل ضغطة.")
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Button(
                             onClick = {
@@ -163,7 +178,7 @@ fun Screen() {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
                     Text("ما كاش جلسة", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    Text("قول لنانو «ابعث طلب» وراح يبان الطلب هنا.")
+                    Text("قولّي في المحادثة «ابعث طلب» وراح نبان لك هنا يا Mido.")
                 }
             }
         }

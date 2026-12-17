@@ -106,7 +106,7 @@ class SessionService : Service() {
         ))
         // ما ننفّذوش أمر قديم بقى من جلسة فاتت
         lastCmdId = Relay.get(code)?.get("cmdId") ?: ""
-        delay(600)
+        delay(300)
         sendShot("start")
         while (SessionState.active) {
             if (System.currentTimeMillis() > SessionState.expiresAt) { endSession("timeout"); break }
@@ -119,7 +119,7 @@ class SessionService : Service() {
                     runCommand(doc, cmdId)
                 }
             }
-            delay(2000)
+            delay(450) // قراءة متقاربة: جلسة عشر دقائق ~800 قراءة، والحد المجاني 50 ألف في النهار
         }
     }
 
@@ -148,11 +148,46 @@ class SessionService : Service() {
             type == "text" -> status = a11y.typeText(doc["cmdText"] ?: "")
             type in listOf("back", "home", "recents") ->
                 if (!a11y.global(type)) status = "global-failed"
+            type == "seq" -> status = runSeq(a11y, doc["cmdText"] ?: "")
             else -> status = "unknown-command"
         }
         SessionState.lastStatus = "$type: $status"
-        delay(900) // الشاشة تستقر قبل اللقطة
+        delay(450) // الشاشة تستقر قبل اللقطة
         sendShot(cmdId, status)
+    }
+
+
+    /** بزاف خطوات في جولة وحدة: "tap 500 640; wait 800; tap 500 300".
+     *  أكبر ربح في السرعة هو نقص الجولات، ماشي تقصير كل انتظار.
+     *  الكتابة تبقى خارج seq باش خانة كلمة السر ما تتدورش عليها بالغلط. */
+    private suspend fun runSeq(a11y: ControlAccessibilityService, spec: String): String {
+        val steps = spec.split(";").map { it.trim() }.filter { it.isNotEmpty() }
+        if (steps.size > 8) return "too-many-steps"
+        for (raw in steps) {
+            if (!SessionState.active) return "seq-stopped"
+            val p = raw.split(Regex("\\s+"))
+            fun n(i: Int, total: Int) = ((p.getOrNull(i)?.toFloatOrNull() ?: 0f) / 1000f * total)
+            when (p[0]) {
+                "tap" -> {
+                    val x = n(1, screenW); val y = n(2, screenH)
+                    moveCursor(x, y)
+                    if (!tap(a11y, x, y)) return "tap-cancelled"
+                }
+                "swipe" -> {
+                    val x1 = n(1, screenW); val y1 = n(2, screenH)
+                    moveCursor(x1, y1)
+                    val ok = suspendCancellableCoroutine { c ->
+                        a11y.swipe(x1, y1, n(3, screenW), n(4, screenH)) { c.resume(it) }
+                    }
+                    if (!ok) return "swipe-cancelled"
+                }
+                "wait" -> delay((p.getOrNull(1)?.toLongOrNull() ?: 500L).coerceIn(0, 5000))
+                "back", "home", "recents" -> if (!a11y.global(p[0])) return "global-failed"
+                else -> return "unknown-step"
+            }
+            delay(200)
+        }
+        return "ok"
     }
 
     private suspend fun moveCursor(x: Float, y: Float) =
@@ -161,14 +196,14 @@ class SessionService : Service() {
     private suspend fun tap(a: ControlAccessibilityService, x: Float, y: Float): Boolean =
         suspendCancellableCoroutine { c -> a.tap(x, y) { c.resume(it) } }
 
-    /** لقطة وحدة، مصغّرة لعرض 720 باش تبقى تحت حد وثيقة Firestore. */
+    /** لقطة وحدة، مصغّرة لعرض 640 باش تبقى تحت حد وثيقة Firestore. */
     private fun sendShot(cmdId: String, status: String = "ok") {
         val bmp = capture() ?: run {
             Relay.patch(code, mapOf("doneCmdId" to cmdId, "cmdStatus" to "capture-failed")); return
         }
-        val scale = 720f / bmp.width
-        val small = Bitmap.createScaledBitmap(bmp, 720, (bmp.height * scale).toInt(), true)
-        val bytes = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 55, it) }.toByteArray()
+        val scale = 640f / bmp.width
+        val small = Bitmap.createScaledBitmap(bmp, 640, (bmp.height * scale).toInt(), true)
+        val bytes = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 60, it) }.toByteArray()
         Relay.patch(code, mapOf(
             "shot" to Base64.encodeToString(bytes, Base64.NO_WRAP),
             "shotId" to cmdId, "shotW" to small.width, "shotH" to small.height,
@@ -191,7 +226,7 @@ class SessionService : Service() {
                 img.close()
                 return Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
             }
-            Thread.sleep(250)
+            Thread.sleep(150)
         }
         return null
     }
