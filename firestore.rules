@@ -1,0 +1,16 @@
+rules_version = '2';
+
+// Nano Control: the session document ID is a long random pairing code
+// generated on the phone. Knowing the code is the capability, so listing
+// is forbidden and everything else is closed. Keep the code private.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /sessions/{code} {
+      allow get, create, update, delete: if code.size() >= 14;
+      allow list: if false;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

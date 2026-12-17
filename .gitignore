@@ -1,0 +1,6 @@
+*.keystore
+.gradle/
+build/
+app/build/
+tools/config.json
+tools/shots/
