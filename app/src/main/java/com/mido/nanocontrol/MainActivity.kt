@@ -72,6 +72,11 @@ fun Screen() {
     var doc by remember { mutableStateOf<Map<String, String>?>(null) }
     var tick by remember { mutableStateOf(0) }
     var note by remember { mutableStateOf("") }
+    var pendingMode by remember { mutableStateOf("nano") }
+    var pendingTask by remember { mutableStateOf("") }
+    var taskText by remember { mutableStateOf("") }
+    var keyText by remember { mutableStateOf("") }
+    var hasKey by remember { mutableStateOf(GeminiKey.load(ctx) != null) }
 
     val a11yOn = ControlAccessibilityService.instance != null
     val overlayOn = Settings.canDrawOverlays(ctx)
@@ -84,6 +89,8 @@ fun Screen() {
                 putExtra("code", code)
                 putExtra("resultCode", res.resultCode)
                 putExtra("data", res.data)
+                putExtra("mode", pendingMode)
+                putExtra("task", pendingTask)
             })
         } else note = "ما وافقتش على تصوير الشاشة، فالجلسة ما بداتش."
     }
@@ -93,7 +100,7 @@ fun Screen() {
             if (FirebaseConfig.isConfigured && !SessionState.active)
                 doc = withContext(Dispatchers.IO) { Relay.get(code) }
             tick++
-            delay(1500)
+            delay(if (SessionState.active) 500 else 1500)
         }
     }
 
@@ -155,6 +162,7 @@ fun Screen() {
                                     !a11yOn -> note = "فعّل خدمة إمكانية الوصول أولاً."
                                     !overlayOn -> note = "اسمح بالظهور فوق التطبيقات أولاً."
                                     else -> {
+                                        pendingMode = "nano"; pendingTask = ""
                                         val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                                         projectionLauncher.launch(mpm.createScreenCaptureIntent())
                                     }
@@ -184,6 +192,85 @@ fun Screen() {
         }
 
         if (note.isNotEmpty()) Text(note, color = Color(0xFFC81E28))
+
+        // أوامر Gemini: الحلقة كاملة في الهاتف، أسرع من المرور بالمحادثة
+        if (GeminiState.question.isNotEmpty()) Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("⚠️ خاصّني موافقتك، Mido", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("Gemini حاب يدير: ${GeminiState.question}")
+                Text("ما تنفّذ والو حتى تقول انت. بلا جواب في دقيقتين، الجواب يولي لا.")
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = { GeminiState.answer = true }, Modifier.weight(1f).height(52.dp)) {
+                        Text("وافق", fontSize = 17.sp)
+                    }
+                    OutlinedButton(onClick = { GeminiState.answer = false }, Modifier.weight(1f).height(52.dp)) {
+                        Text("لا، حبّس", fontSize = 17.sp)
+                    }
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("أوامر Gemini ⚡", fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                if (!hasKey) {
+                    Text("الصق مفتاح Gemini API مرة وحدة. يبقى مشفّر في هاتفك برك، ما يتبعث لحتى واحد وما يدخلش في المستودع. تجيبو من aistudio.google.com/apikey بحسابك.")
+                    OutlinedTextField(
+                        value = keyText, onValueChange = { keyText = it },
+                        label = { Text("المفتاح") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            if (keyText.isBlank()) note = "الصق المفتاح أولاً."
+                            else { GeminiKey.save(ctx, keyText); keyText = ""; hasKey = true; note = "" }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                    ) { Text("احفظ المفتاح في الهاتف") }
+                } else {
+                    Text("اكتب واش تحب يندار، مثلاً: افتح إنستغرام وروح للرسائل. Gemini يشوف الشاشة ويدير حتى ${GeminiState.maxSteps} خطوة، ويوقف يسقسيك قبل أي إرسال ولا شراء ولا حذف.")
+                    OutlinedTextField(
+                        value = taskText, onValueChange = { taskText = it },
+                        label = { Text("المهمة") }, minLines = 2,
+                        enabled = !SessionState.active,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (SessionState.active && GeminiState.running) {
+                        Text("الخطوة ${GeminiState.step} من ${GeminiState.maxSteps} · بقاو ${GeminiState.maxSteps - GeminiState.step}")
+                        if (GeminiState.status.isNotEmpty()) Text(GeminiState.status)
+                        Button(
+                            onClick = { SessionService.stop(ctx) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC81E28)),
+                            modifier = Modifier.fillMaxWidth().height(56.dp)
+                        ) { Text("إيقاف", fontSize = 18.sp) }
+                    } else {
+                        if (GeminiState.status.isNotEmpty() && !SessionState.active) Text(GeminiState.status)
+                        Button(
+                            onClick = {
+                                when {
+                                    SessionState.active -> note = "كاينة جلسة خدامة، وقّفها أولاً."
+                                    !a11yOn -> note = "فعّل خدمة إمكانية الوصول أولاً."
+                                    !overlayOn -> note = "اسمح بالظهور فوق التطبيقات أولاً."
+                                    taskText.isBlank() -> note = "اكتب المهمة أولاً."
+                                    else -> {
+                                        note = ""
+                                        pendingMode = "gemini"; pendingTask = taskText.trim()
+                                        val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(56.dp)
+                        ) { Text("نفّذ", fontSize = 18.sp) }
+                    }
+                    OutlinedButton(
+                        onClick = { GeminiKey.clear(ctx); hasKey = false },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("امسح المفتاح من الهاتف") }
+                }
+            }
+        }
+
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -55,6 +55,8 @@ class SessionService : Service() {
     private var reader: ImageReader? = null
     private lateinit var overlay: CursorOverlay
     private var code = ""
+    private var mode = "nano"
+    private var task = ""
     private var screenW = 1080
     private var screenH = 2400
     private var lastCmdId = ""
@@ -64,6 +66,8 @@ class SessionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { scope.launch { endSession("stopped-by-user") }; return START_NOT_STICKY }
         code = intent?.getStringExtra("code") ?: return START_NOT_STICKY
+        mode = intent.getStringExtra("mode") ?: "nano"
+        task = intent.getStringExtra("task") ?: ""
         val resultCode = intent.getIntExtra("resultCode", 0)
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
             intent.getParcelableExtra("data", Intent::class.java)
@@ -71,7 +75,7 @@ class SessionService : Service() {
         if (data == null) { stopSelf(); return START_NOT_STICKY }
 
         startForegroundWithNotification()
-        overlay = CursorOverlay(this) { scope.launch { endSession("stopped-by-user") } }
+        overlay = CursorOverlay(this)
         overlay.show()
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -93,7 +97,7 @@ class SessionService : Service() {
 
         SessionState.active = true
         SessionState.expiresAt = System.currentTimeMillis() + SESSION_MS
-        job = scope.launch { loop() }
+        job = scope.launch { if (mode == "gemini") loopGemini() else loop() }
         return START_NOT_STICKY
     }
 
@@ -121,6 +125,129 @@ class SessionService : Service() {
             }
             delay(450) // قراءة متقاربة: جلسة عشر دقائق ~800 قراءة، والحد المجاني 50 ألف في النهار
         }
+    }
+
+
+    /** وضع Gemini: الحلقة كاملة في الهاتف، بلا وسيط وبلا انتظار المحادثة.
+     *  لقطة، قرار، تنفيذ، ويعاود حتى تكمل المهمة ولا يخلص حد الخطوات
+     *  ولا الوقت. الأفعال الخطيرة توقف وتسقسي المستخدم في التطبيق. */
+    private suspend fun loopGemini() {
+        val key = GeminiKey.load(this)
+        if (key == null) {
+            GeminiState.status = "ما كاش مفتاح Gemini محفوظ."
+            endSession("no-gemini-key"); return
+        }
+        GeminiState.running = true
+        GeminiState.step = 0
+        GeminiState.maxSteps = 15
+        GeminiState.status = "بديت المهمة…"
+        val deadline = System.currentTimeMillis() + 5 * 60 * 1000L
+        val history = StringBuilder()
+        delay(400)
+        try {
+            while (SessionState.active && GeminiState.step < GeminiState.maxSteps) {
+                if (System.currentTimeMillis() > deadline) {
+                    GeminiState.status = "خلص وقت المهمة (خمس دقائق) قبل ما تكمل."
+                    break
+                }
+                val jpeg = captureJpeg()
+                if (jpeg == null) { GeminiState.status = "ما قدرتش نصور الشاشة."; break }
+                val reply = Gemini.ask(key, task, history.toString(), jpeg)
+                if (!SessionState.active) break
+                if (reply.say.isNotBlank()) GeminiState.status = reply.say
+                if (reply.state == "done") {
+                    GeminiState.status = "كملت 🌹 " + reply.say
+                    break
+                }
+                if (reply.state == "need_user" || reply.actions.isEmpty()) {
+                    GeminiState.status = "حبسّت وخاصّني انت: " + reply.say.ifBlank { "ما عرفتش نكمل." }
+                    break
+                }
+                val invalid = reply.actions.firstNotNullOfOrNull { Gemini.validate(it) }
+                if (invalid != null) {
+                    history.appendLine("- التطبيق رفض فعل: $invalid")
+                    continue
+                }
+                val risky = reply.actions.filter { Gemini.isRisky(it, reply.say) }
+                if (risky.isNotEmpty()) {
+                    val what = risky.joinToString("؛ ") { it.reason.ifBlank { it.type } }
+                    if (!askUser(what)) {
+                        GeminiState.status = "وقّفت كيما قلت، ما نفّذتش: $what"
+                        break
+                    }
+                    history.appendLine("- المستخدم وافق على: $what")
+                }
+                val a11y = ControlAccessibilityService.instance
+                if (a11y == null) { GeminiState.status = "خدمة إمكانية الوصول طافية."; break }
+                for (a in reply.actions) {
+                    if (!SessionState.active || GeminiState.step >= GeminiState.maxSteps) break
+                    GeminiState.step++
+                    val r = runGAction(a11y, a)
+                    history.appendLine("- ${a.type} ${a.x},${a.y} ${a.reason} -> $r")
+                    if (r == "refused-password-field")
+                        history.appendLine("- التطبيق يرفض الكتابة في خانات كلمة السر، ما تعاودش")
+                    delay(250)
+                }
+                delay(500) // الشاشة تستقر قبل اللقطة الجاية
+            }
+            if (SessionState.active && GeminiState.step >= GeminiState.maxSteps)
+                GeminiState.status = "وصلت لحد ${GeminiState.maxSteps} خطوة وحبسّت. إذا مازال خاصك، عاود اطلب."
+        } catch (e: GeminiError) {
+            GeminiState.status = e.message ?: "مشكل مع Gemini."
+        }
+        GeminiState.running = false
+        endSession("gemini-done")
+    }
+
+    private suspend fun runGAction(a11y: ControlAccessibilityService, a: GAction): String {
+        fun px(v: Int, total: Int) = v / 1000f * total
+        return when (a.type) {
+            "tap" -> {
+                val x = px(a.x, screenW); val y = px(a.y, screenH)
+                moveCursor(x, y)
+                if (tap(a11y, x, y)) "ok" else "tap-cancelled"
+            }
+            "swipe" -> {
+                val x1 = px(a.x, screenW); val y1 = px(a.y, screenH)
+                moveCursor(x1, y1)
+                val ok = suspendCancellableCoroutine { c ->
+                    a11y.swipe(x1, y1, px(a.x2, screenW), px(a.y2, screenH)) { c.resume(it) }
+                }
+                if (ok) "ok" else "swipe-cancelled"
+            }
+            "text" -> a11y.typeText(a.text)
+            "wait" -> { delay(a.ms); "ok" }
+            "back", "home", "recents" -> if (a11y.global(a.type)) "ok" else "global-failed"
+            else -> "unknown"
+        }
+    }
+
+    /** يجيب التطبيق للواجهة ويسقسي. بلا جواب في دقيقتين، الجواب هو لا. */
+    private suspend fun askUser(what: String): Boolean {
+        GeminiState.answer = null
+        GeminiState.question = what
+        GeminiState.status = "يستنى موافقتك…"
+        runCatching {
+            startActivity(Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        }
+        val until = System.currentTimeMillis() + 2 * 60 * 1000L
+        while (SessionState.active && System.currentTimeMillis() < until) {
+            GeminiState.answer?.let { GeminiState.question = ""; return it }
+            delay(400)
+        }
+        GeminiState.question = ""
+        return false
+    }
+
+    private fun captureJpeg(): ByteArray? {
+        val bmp = capture() ?: return null
+        val scale = 640f / bmp.width
+        val small = Bitmap.createScaledBitmap(bmp, 640, (bmp.height * scale).toInt(), true)
+        val bytes = ByteArrayOutputStream()
+            .also { small.compress(Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
+        bmp.recycle(); small.recycle()
+        return bytes
     }
 
     private suspend fun runCommand(doc: Map<String, String>, cmdId: String) {
@@ -234,8 +361,11 @@ class SessionService : Service() {
     private fun endSession(reason: String) {
         if (!SessionState.active) { cleanup(); return }
         SessionState.active = false
+        GeminiState.running = false
+        GeminiState.question = ""
         // نمسحو اللقطة من الوسيط، ما تبقى حتى صورة بعد الجلسة
-        Relay.patch(code, mapOf("state" to "ended", "cmdStatus" to reason, "shot" to ""))
+        if (mode == "nano")
+            Relay.patch(code, mapOf("state" to "ended", "cmdStatus" to reason, "shot" to ""))
         cleanup()
     }
 
