@@ -1,0 +1,247 @@
+package com.mido.nanocontrol
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Base64
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
+
+object SessionState {
+    @Volatile var active = false
+    @Volatile var expiresAt = 0L
+    @Volatile var lastStatus = ""
+}
+
+/**
+ * الجلسة نفسها. تبدا غير بعد قبول المستخدم وموافقتو على تصوير الشاشة،
+ * وتخلص بزر الإيقاف ولا وحدها بعد عشر دقائق.
+ *
+ * الحلقة معلنة وبطيئة: كل ثانيتين تقرا الوثيقة، وإذا لقات أمر جديد
+ * تحرّك المؤشر، تنفّذ، تستنى الشاشة تستقر، وتبعث لقطة وحدة.
+ * ما كاش لقطات خارج الجلسة، وآخر لقطة تتمسح من Firestore كي تخلص.
+ */
+class SessionService : Service() {
+
+    private val scope = CoroutineScope(Dispatchers.IO)
+    private var job: Job? = null
+    private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private lateinit var overlay: CursorOverlay
+    private var code = ""
+    private var screenW = 1080
+    private var screenH = 2400
+    private var lastCmdId = ""
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) { scope.launch { endSession("stopped-by-user") }; return START_NOT_STICKY }
+        code = intent?.getStringExtra("code") ?: return START_NOT_STICKY
+        val resultCode = intent.getIntExtra("resultCode", 0)
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+            intent.getParcelableExtra("data", Intent::class.java)
+        else @Suppress("DEPRECATION") intent.getParcelableExtra("data")
+        if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+        startForegroundWithNotification()
+        overlay = CursorOverlay(this) { scope.launch { endSession("stopped-by-user") } }
+        overlay.show()
+
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val m = DisplayMetrics()
+        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(m)
+        screenW = m.widthPixels; screenH = m.heightPixels
+
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projection = mpm.getMediaProjection(resultCode, data)
+        projection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { scope.launch { endSession("projection-stopped") } }
+        }, Handler(Looper.getMainLooper()))
+        val imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
+        reader = imageReader
+        virtualDisplay = projection?.createVirtualDisplay(
+            "nano-control", screenW, screenH, m.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader.surface, null, null
+        )
+
+        SessionState.active = true
+        SessionState.expiresAt = System.currentTimeMillis() + SESSION_MS
+        job = scope.launch { loop() }
+        return START_NOT_STICKY
+    }
+
+    private suspend fun loop() {
+        Relay.patch(code, mapOf(
+            "state" to "active",
+            "expiresAt" to SessionState.expiresAt,
+            "deviceW" to screenW, "deviceH" to screenH,
+            "cmdStatus" to "session-started"
+        ))
+        // ما ننفّذوش أمر قديم بقى من جلسة فاتت
+        lastCmdId = Relay.get(code)?.get("cmdId") ?: ""
+        delay(600)
+        sendShot("start")
+        while (SessionState.active) {
+            if (System.currentTimeMillis() > SessionState.expiresAt) { endSession("timeout"); break }
+            val doc = Relay.get(code)
+            if (doc != null) {
+                if (doc["state"] == "ended") { cleanup(); break }
+                val cmdId = doc["cmdId"] ?: ""
+                if (cmdId.isNotEmpty() && cmdId != lastCmdId && doc["state"] == "active") {
+                    lastCmdId = cmdId
+                    runCommand(doc, cmdId)
+                }
+            }
+            delay(2000)
+        }
+    }
+
+    private suspend fun runCommand(doc: Map<String, String>, cmdId: String) {
+        val type = doc["cmdType"] ?: ""
+        fun px(key: String, total: Int) = ((doc[key]?.toFloatOrNull() ?: 0f) / 1000f * total)
+        val a11y = ControlAccessibilityService.instance
+        var status = "ok"
+        when {
+            type == "shot" -> {}
+            type == "end" -> { endSession("ended-by-assistant"); return }
+            a11y == null -> status = "accessibility-off"
+            type == "tap" -> {
+                val x = px("cmdX", screenW); val y = px("cmdY", screenH)
+                moveCursor(x, y)
+                if (!tap(a11y, x, y)) status = "tap-cancelled"
+            }
+            type == "swipe" -> {
+                val x1 = px("cmdX", screenW); val y1 = px("cmdY", screenH)
+                moveCursor(x1, y1)
+                val ok = suspendCancellableCoroutine { c ->
+                    a11y.swipe(x1, y1, px("cmdX2", screenW), px("cmdY2", screenH)) { c.resume(it) }
+                }
+                if (!ok) status = "swipe-cancelled"
+            }
+            type == "text" -> status = a11y.typeText(doc["cmdText"] ?: "")
+            type in listOf("back", "home", "recents") ->
+                if (!a11y.global(type)) status = "global-failed"
+            else -> status = "unknown-command"
+        }
+        SessionState.lastStatus = "$type: $status"
+        delay(900) // الشاشة تستقر قبل اللقطة
+        sendShot(cmdId, status)
+    }
+
+    private suspend fun moveCursor(x: Float, y: Float) =
+        suspendCancellableCoroutine { c -> overlay.moveTo(x, y) { c.resume(Unit) } }
+
+    private suspend fun tap(a: ControlAccessibilityService, x: Float, y: Float): Boolean =
+        suspendCancellableCoroutine { c -> a.tap(x, y) { c.resume(it) } }
+
+    /** لقطة وحدة، مصغّرة لعرض 720 باش تبقى تحت حد وثيقة Firestore. */
+    private fun sendShot(cmdId: String, status: String = "ok") {
+        val bmp = capture() ?: run {
+            Relay.patch(code, mapOf("doneCmdId" to cmdId, "cmdStatus" to "capture-failed")); return
+        }
+        val scale = 720f / bmp.width
+        val small = Bitmap.createScaledBitmap(bmp, 720, (bmp.height * scale).toInt(), true)
+        val bytes = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 55, it) }.toByteArray()
+        Relay.patch(code, mapOf(
+            "shot" to Base64.encodeToString(bytes, Base64.NO_WRAP),
+            "shotId" to cmdId, "shotW" to small.width, "shotH" to small.height,
+            "shotAt" to System.currentTimeMillis(),
+            "doneCmdId" to cmdId, "cmdStatus" to status
+        ))
+        bmp.recycle(); small.recycle()
+    }
+
+    private fun capture(): Bitmap? {
+        repeat(6) {
+            val img = reader?.acquireLatestImage()
+            if (img != null) {
+                val plane = img.planes[0]
+                val rowPadding = plane.rowStride - plane.pixelStride * screenW
+                val bmp = Bitmap.createBitmap(
+                    screenW + rowPadding / plane.pixelStride, screenH, Bitmap.Config.ARGB_8888
+                )
+                bmp.copyPixelsFromBuffer(plane.buffer)
+                img.close()
+                return Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
+            }
+            Thread.sleep(250)
+        }
+        return null
+    }
+
+    private fun endSession(reason: String) {
+        if (!SessionState.active) { cleanup(); return }
+        SessionState.active = false
+        // نمسحو اللقطة من الوسيط، ما تبقى حتى صورة بعد الجلسة
+        Relay.patch(code, mapOf("state" to "ended", "cmdStatus" to reason, "shot" to ""))
+        cleanup()
+    }
+
+    private fun cleanup() {
+        SessionState.active = false
+        job?.cancel()
+        if (::overlay.isInitialized) overlay.hide()
+        virtualDisplay?.release()
+        reader?.close()
+        projection?.stop()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() { SessionState.active = false; super.onDestroy() }
+
+    private fun startForegroundWithNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel("session", "جلسة التحكم", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val stop = PendingIntent.getService(
+            this, 1,
+            Intent(this, SessionService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val n: Notification = NotificationCompat.Builder(this, "session")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("نانو يتحكم في هاتفك ذرك")
+            .setContentText("الجلسة مرئية وتخلص وحدها بعد عشر دقائق")
+            .setOngoing(true)
+            .addAction(0, "إيقاف", stop)
+            .build()
+        // minSdk هو 29، فالنوع هذا ديما متوفر
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+    }
+
+    companion object {
+        const val ACTION_STOP = "stop"
+        const val SESSION_MS = 10 * 60 * 1000L
+        fun stop(ctx: Context) =
+            ctx.startService(Intent(ctx, SessionService::class.java).setAction(ACTION_STOP))
+    }
+}

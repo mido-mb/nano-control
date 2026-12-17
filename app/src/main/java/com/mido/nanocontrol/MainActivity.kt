@@ -1,0 +1,211 @@
+package com.mido.nanocontrol
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.security.SecureRandom
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // إشعار الجلسة لازم يبان، فما نخلّيوش الصلاحية للصدفة
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(
+                primary = Color(0xFF1478FF), background = Color(0xFFEAF4FF),
+                surface = Color.White
+            )) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) { Screen() }
+            }
+        }
+    }
+}
+
+/** كود ربط طويل يتولّد في الهاتف. هو مفتاح الوصول، ما يتبعث لحتى واحد آخر. */
+fun pairingCode(ctx: Context): String {
+    val p = ctx.getSharedPreferences("nano", Context.MODE_PRIVATE)
+    p.getString("code", null)?.let { return it }
+    val abc = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    val r = SecureRandom()
+    val code = (0 until 12).map { abc[r.nextInt(abc.length)] }.joinToString("")
+        .chunked(4).joinToString("-")
+    p.edit().putString("code", code).apply()
+    return code
+}
+
+@Composable
+fun Screen() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val code = remember { pairingCode(ctx) }
+    var doc by remember { mutableStateOf<Map<String, String>?>(null) }
+    var tick by remember { mutableStateOf(0) }
+    var note by remember { mutableStateOf("") }
+
+    val a11yOn = ControlAccessibilityService.instance != null
+    val overlayOn = Settings.canDrawOverlays(ctx)
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            ctx.startForegroundService(Intent(ctx, SessionService::class.java).apply {
+                putExtra("code", code)
+                putExtra("resultCode", res.resultCode)
+                putExtra("data", res.data)
+            })
+        } else note = "ما وافقتش على تصوير الشاشة، فالجلسة ما بداتش."
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (FirebaseConfig.isConfigured && !SessionState.active)
+                doc = withContext(Dispatchers.IO) { Relay.get(code) }
+            tick++
+            delay(3000)
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("تحكم نانو", fontSize = 30.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "ما كاش حتى جلسة بلا قبولك هنا. المؤشر الأزرق يبان طول الوقت، " +
+                "وزر الإيقاف يقطع كلش في لحظة، والجلسة تخلص وحدها بعد عشر دقائق.",
+            fontSize = 15.sp
+        )
+
+        if (!FirebaseConfig.isConfigured) Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text("الإعداد ما كملش", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text("لازم تعمّر PROJECT_ID و API_KEY في ملف FirebaseConfig.kt قبل ما يخدم الاتصال.")
+            }
+        }
+
+        if (SessionState.active) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("الجلسة خدامة", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    val left = ((SessionState.expiresAt - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+                    Text("تخلص وحدها بعد ${left / 60}:${"%02d".format(left % 60)}")
+                    if (SessionState.lastStatus.isNotEmpty()) Text("آخر أمر: ${SessionState.lastStatus}")
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = { SessionService.stop(ctx) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC81E28)),
+                        modifier = Modifier.fillMaxWidth().height(64.dp)
+                    ) { Text("إيقاف التحكم ذرك", fontSize = 20.sp) }
+                }
+            }
+        } else if (doc?.get("state") == "requested") {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("نانو يطلب التحكم في هاتفك", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    (doc?.get("requestNote") ?: "").takeIf { it.isNotBlank() }
+                        ?.let { Text("علاش: $it") }
+                    Text("إذا قبلت، Android راح يطلب منك موافقة تصوير الشاشة ثاني.")
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            onClick = {
+                                when {
+                                    !a11yOn -> note = "فعّل خدمة إمكانية الوصول أولاً."
+                                    !overlayOn -> note = "اسمح بالظهور فوق التطبيقات أولاً."
+                                    else -> {
+                                        val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(56.dp)
+                        ) { Text("نقبل", fontSize = 18.sp) }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    Relay.patch(code, mapOf("state" to "idle", "cmdStatus" to "rejected"))
+                                    doc = Relay.get(code)
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(56.dp)
+                        ) { Text("نرفض", fontSize = 18.sp) }
+                    }
+                }
+            }
+        } else {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("ما كاش جلسة", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("قول لنانو «ابعث طلب» وراح يبان الطلب هنا.")
+                }
+            }
+        }
+
+        if (note.isNotEmpty()) Text(note, color = Color(0xFFC81E28))
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("كود الربط", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text(code, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("مدّو لنانو برك. اللي يعرف هذا الكود يقدر يبعث طلبات، بصح التحكم ما يبداش حتى تقبل انت.")
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("الصلاحيات", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                PermissionRow("إمكانية الوصول (الضغط والسحب)", a11yOn) {
+                    ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+                PermissionRow("الظهور فوق التطبيقات (المؤشر الأزرق)", overlayOn) {
+                    ctx.startActivity(Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${ctx.packageName}")
+                    ))
+                }
+                Text("تصوير الشاشة: Android يطلبها في كل جلسة، ما تتبقاش مفتوحة.")
+            }
+        }
+        // قراءة tick هنا تخلي الشاشة تتعاود كل ثلاث ثواني،
+        // باش حالة الصلاحيات والوقت المتبقي يبانو محدّثين
+        tick
+    }
+}
+
+@Composable
+fun PermissionRow(label: String, on: Boolean, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (on) "✓" else "○", fontSize = 20.sp,
+            color = if (on) Color(0xFF12805C) else Color.Gray)
+        Spacer(Modifier.width(10.dp))
+        Text(label, Modifier.weight(1f))
+        if (!on) Button(onClick = open) { Text("فعّل") }
+    }
+}
