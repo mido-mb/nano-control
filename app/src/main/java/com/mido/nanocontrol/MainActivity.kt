@@ -64,6 +64,14 @@ fun pairingCode(ctx: Context): String {
     return code
 }
 
+/** طلب Firebase يعيش ثلاث دقائق برك. الطلب القديم ما يبقاش يستنى
+ *  في الشاشة وما يتقبلش بالغلط بعد ساعات. */
+fun requestExpired(doc: Map<String, String>): Boolean {
+    val at = doc["requestedAt"]?.toLongOrNull() ?: return true
+    val age = System.currentTimeMillis() - at
+    return age > 3 * 60 * 1000L || age < -5 * 60 * 1000L
+}
+
 @Composable
 fun Screen() {
     val ctx = LocalContext.current
@@ -80,6 +88,8 @@ fun Screen() {
 
     val a11yOn = ControlAccessibilityService.instance != null
     val overlayOn = Settings.canDrawOverlays(ctx)
+    // الإعدادات تتفتح وحدها غير في أول مرة كي تنقص صلاحية
+    var settingsOpen by remember { mutableStateOf(!a11yOn || !overlayOn) }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -98,7 +108,13 @@ fun Screen() {
     LaunchedEffect(Unit) {
         while (true) {
             if (FirebaseConfig.isConfigured && !SessionState.active)
-                doc = withContext(Dispatchers.IO) { Relay.get(code) }
+                doc = withContext(Dispatchers.IO) {
+                    val d = Relay.get(code)
+                    if (d != null && d["state"] == "requested" && requestExpired(d)) {
+                        Relay.patch(code, mapOf("state" to "idle", "cmdStatus" to "request-expired"))
+                        Relay.get(code)
+                    } else d
+                }
             tick++
             delay(if (SessionState.active) 500 else 1500)
         }
@@ -148,7 +164,7 @@ fun Screen() {
                     ) { Text("إيقاف التحكم ذرك", fontSize = 20.sp) }
                 }
             }
-        } else if (doc?.get("state") == "requested") {
+        } else if (doc?.let { it["state"] == "requested" && !requestExpired(it) } == true) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("🌹 نانو يطلب إذنك، Mido", fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -214,19 +230,10 @@ fun Screen() {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("أوامر Gemini ⚡", fontWeight = FontWeight.Bold, fontSize = 19.sp)
                 if (!hasKey) {
-                    Text("الصق مفتاح Gemini API مرة وحدة. يبقى مشفّر في هاتفك برك، ما يتبعث لحتى واحد وما يدخلش في المستودع. تجيبو من aistudio.google.com/apikey بحسابك.")
-                    OutlinedTextField(
-                        value = keyText, onValueChange = { keyText = it },
-                        label = { Text("المفتاح") }, singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            if (keyText.isBlank()) note = "الصق المفتاح أولاً."
-                            else { GeminiKey.save(ctx, keyText); keyText = ""; hasKey = true; note = "" }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(50.dp)
-                    ) { Text("احفظ المفتاح في الهاتف") }
+                    Text("خاصّك مفتاح Gemini مرة وحدة باش يخدم هذا الوضع. تلقاه في الإعدادات لتحت، ويبقى مشفّر في هاتفك برك.")
+                    Button(onClick = { settingsOpen = true }, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                        Text("افتح الإعدادات والصق المفتاح")
+                    }
                 } else {
                     Text("اكتب واش تحب يندار، مثلاً: افتح إنستغرام وروح للرسائل. Gemini يشوف الشاشة ويدير حتى ${GeminiState.maxSteps} خطوة، ويوقف يسقسيك قبل أي إرسال ولا شراء ولا حذف.")
                     OutlinedTextField(
@@ -235,6 +242,31 @@ fun Screen() {
                         enabled = !SessionState.active,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (!SessionState.active) {
+                        // اختصارات محلية تخدم في الحين بلا Gemini وبلا تصوير:
+                        // اللي اخترناهم هما اللي يقدر التطبيق يديرهم صح
+                        Text("اختصارات سريعة ⚡", fontWeight = FontWeight.Bold)
+                        fun a11yOrNote(): ControlAccessibilityService? =
+                            ControlAccessibilityService.instance
+                                ?: run { note = "فعّل خدمة إمكانية الوصول أولاً من الإعدادات."; null }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { a11yOrNote()?.global("back") }, Modifier.weight(1f)) { Text("ارجع للوراء") }
+                            OutlinedButton(onClick = { a11yOrNote()?.global("home") }, Modifier.weight(1f)) { Text("الرئيسية") }
+                            OutlinedButton(onClick = { a11yOrNote()?.global("recents") }, Modifier.weight(1f)) { Text("المفتوحة") }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching { ctx.startActivity(Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)) }
+                                        .onFailure { note = "ما لقيتش تطبيق كاميرا يفتح." }
+                                }, Modifier.weight(1f)
+                            ) { Text("افتح الكاميرا") }
+                            OutlinedButton(
+                                onClick = { ctx.startActivity(Intent(Settings.ACTION_SETTINGS)) },
+                                Modifier.weight(1f)
+                            ) { Text("إعدادات الهاتف") }
+                        }
+                    }
                     if (SessionState.active && GeminiState.running) {
                         Text("الخطوة ${GeminiState.step} من ${GeminiState.maxSteps} · بقاو ${GeminiState.maxSteps - GeminiState.step}")
                         if (GeminiState.status.isNotEmpty()) Text(GeminiState.status)
@@ -263,6 +295,35 @@ fun Screen() {
                             modifier = Modifier.fillMaxWidth().height(56.dp)
                         ) { Text("نفّذ", fontSize = 18.sp) }
                     }
+                }
+            }
+        }
+
+
+        // المفتاح وكود Firebase والصلاحيات هنا، ما يغطّيوش الشاشة الرئيسية
+        OutlinedButton(onClick = { settingsOpen = !settingsOpen }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text(if (settingsOpen) "⚙️ سكّر الإعدادات" else "⚙️ الإعدادات (المفتاح، كود الربط، الصلاحيات)")
+        }
+        if (settingsOpen) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("مفتاح Gemini", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                if (!hasKey) {
+                    Text("الصق مفتاح Gemini API مرة وحدة. يبقى مشفّر في هاتفك برك، ما يتبعث لحتى واحد وما يدخلش في المستودع. تجيبو من aistudio.google.com/apikey بحسابك.")
+                    OutlinedTextField(
+                        value = keyText, onValueChange = { keyText = it },
+                        label = { Text("المفتاح") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            if (keyText.isBlank()) note = "الصق المفتاح أولاً."
+                            else { GeminiKey.save(ctx, keyText); keyText = ""; hasKey = true; note = "" }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                    ) { Text("احفظ المفتاح في الهاتف") }
+                } else {
+                    Text("المفتاح محفوظ ومشفّر في هاتفك ✓")
                     OutlinedButton(
                         onClick = { GeminiKey.clear(ctx); hasKey = false },
                         modifier = Modifier.fillMaxWidth()
@@ -270,7 +331,6 @@ fun Screen() {
                 }
             }
         }
-
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -294,6 +354,7 @@ fun Screen() {
                 }
                 Text("تصوير الشاشة: Android يطلبها في كل جلسة، ما تتبقاش مفتوحة.")
             }
+        }
         }
         // قراءة tick هنا تخلي الشاشة تتعاود كل ثلاث ثواني،
         // باش حالة الصلاحيات والوقت المتبقي يبانو محدّثين

@@ -19,6 +19,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -141,18 +144,24 @@ class SessionService : Service() {
         GeminiState.step = 0
         GeminiState.maxSteps = 15
         GeminiState.status = "بديت المهمة…"
+        buzz(60) // اهتزاز خفيف: بديت
         val deadline = System.currentTimeMillis() + 5 * 60 * 1000L
         val history = StringBuilder()
+        var pending: Shot? = null
+        var badRounds = 0
         delay(400)
         try {
             while (SessionState.active && GeminiState.step < GeminiState.maxSteps) {
                 if (System.currentTimeMillis() > deadline) {
                     GeminiState.status = "خلص وقت المهمة (خمس دقائق) قبل ما تكمل."
+                    buzz(250)
                     break
                 }
-                val jpeg = captureJpeg()
-                if (jpeg == null) { GeminiState.status = "ما قدرتش نصور الشاشة."; break }
-                val reply = Gemini.ask(key, task, history.toString(), jpeg)
+                val shot = pending ?: captureShot(); pending = null
+                if (shot == null) { GeminiState.status = "ما قدرتش نصور الشاشة."; break }
+                // بايتات اللقطة تتمسح بعد الجولة، نجحت ولا فشلت؛ ما تبقى حتى صورة
+                val reply = try { Gemini.ask(key, task, history.toString(), shot.jpeg) }
+                    finally { shot.jpeg.fill(0) }
                 if (!SessionState.active) break
                 if (reply.say.isNotBlank()) GeminiState.status = reply.say
                 if (reply.state == "done") {
@@ -165,9 +174,16 @@ class SessionService : Service() {
                 }
                 val invalid = reply.actions.firstNotNullOfOrNull { Gemini.validate(it) }
                 if (invalid != null) {
-                    history.appendLine("- التطبيق رفض فعل: $invalid")
+                    // جولات الرفض تتحسب ثاني، وإلا موديل يغلط ديما يدور
+                    // على الحصة المجانية حتى يخلص الوقت
+                    if (++badRounds >= 3) {
+                        GeminiState.status = "Gemini بقى يرجّع أفعال ما تتفهمش، حبسّت. عاود المهمة بصيغة أخرى."
+                        break
+                    }
+                    history.appendLine("- التطبيق رفض فعل: $invalid. صحّح الإحداثيات والأفعال في الرد الجاي.")
                     continue
                 }
+                badRounds = 0
                 val risky = reply.actions.filter { Gemini.isRisky(it, reply.say) }
                 if (risky.isNotEmpty()) {
                     val what = risky.joinToString("؛ ") { it.reason.ifBlank { it.type } }
@@ -189,12 +205,43 @@ class SessionService : Service() {
                     delay(250)
                 }
                 delay(500) // الشاشة تستقر قبل اللقطة الجاية
+                // كشف الشاشة اللي ما تبدلتش: نقارنو بصمة اللقطة قبل وبعد.
+                // ضغطة ما دارت والو تتعاود مرة وحدة بإزاحة صغيرة، غير
+                // إذا كانت خطيرة ولا معاها كتابة (إعادة زر إرسال تقدر
+                // تبعث مرتين). إذا بقات كيف كيف، الموديل يسمعها صراحة
+                // في الجولة الجاية باش ما يدورش على نفس البلاصة.
+                if (SessionState.active) {
+                    var after = captureShot()
+                    val lastTap = reply.actions.lastOrNull { it.type == "tap" }
+                    if (after != null && lastTap != null && sameScreen(shot.hash, after.hash)) {
+                        val canRetry = risky.isEmpty() &&
+                            reply.actions.none { it.type == "text" } &&
+                            GeminiState.step < GeminiState.maxSteps
+                        if (canRetry) {
+                            GeminiState.step++
+                            val retry = lastTap.copy(
+                                x = (lastTap.x + 15).coerceIn(0, 1000),
+                                y = (lastTap.y + 10).coerceIn(0, 1000)
+                            )
+                            val r = runGAction(a11y, retry)
+                            history.appendLine("- الشاشة ما تبدلتش بعد الضغطة، فعاود التطبيق مرة وحدة بإزاحة صغيرة ${retry.x},${retry.y} -> $r")
+                            delay(500)
+                            after.jpeg.fill(0); after = captureShot()
+                        }
+                        if (after != null && sameScreen(shot.hash, after.hash))
+                            history.appendLine("- تنبيه من التطبيق: الشاشة مازالت كيف كيف، يعني الفعل ما نجحش. ما تعاودش نفس الضغطة؛ جرّب عنصر ولا طريق أخرى، ولا رجّع need_user.")
+                    }
+                    pending = after
+                }
             }
-            if (SessionState.active && GeminiState.step >= GeminiState.maxSteps)
+            if (SessionState.active && GeminiState.step >= GeminiState.maxSteps) {
                 GeminiState.status = "وصلت لحد ${GeminiState.maxSteps} خطوة وحبسّت. إذا مازال خاصك، عاود اطلب."
+                buzz(250) // اهتزاز طويل: خلص الحد
+            }
         } catch (e: GeminiError) {
             GeminiState.status = e.message ?: "مشكل مع Gemini."
         }
+        pending?.jpeg?.fill(0)
         GeminiState.running = false
         endSession("gemini-done")
     }
@@ -227,6 +274,7 @@ class SessionService : Service() {
         GeminiState.answer = null
         GeminiState.question = what
         GeminiState.status = "يستنى موافقتك…"
+        buzz(80, 80, 80) // اهتزاز مزدوج: خاصّني موافقتك
         runCatching {
             startActivity(Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
@@ -240,14 +288,40 @@ class SessionService : Service() {
         return false
     }
 
-    private fun captureJpeg(): ByteArray? {
+    /** لقطة Gemini مع بصمتها البصرية، باش نعرفو إذا الشاشة تبدلت صح. */
+    private class Shot(val jpeg: ByteArray, val hash: Long)
+
+    private fun captureShot(): Shot? {
         val bmp = capture() ?: return null
         val scale = 640f / bmp.width
         val small = Bitmap.createScaledBitmap(bmp, 640, (bmp.height * scale).toInt(), true)
         val bytes = ByteArrayOutputStream()
             .also { small.compress(Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
-        bmp.recycle(); small.recycle()
-        return bytes
+        // بصمة 8x8 رمادية: الساعة في الشريط ولا النقطة الزرقاء ما
+        // يبدّلوهاش تقريباً، بصح شاشة جديدة تبدّلها بزاف
+        val tiny = Bitmap.createScaledBitmap(small, 8, 8, true)
+        val lum = IntArray(64) { i ->
+            val c = tiny.getPixel(i % 8, i / 8)
+            (android.graphics.Color.red(c) * 30 + android.graphics.Color.green(c) * 59 +
+                android.graphics.Color.blue(c) * 11) / 100
+        }
+        val avg = lum.average()
+        var hash = 0L
+        lum.forEach { hash = (hash shl 1) or (if (it > avg) 1L else 0L) }
+        bmp.recycle(); small.recycle(); tiny.recycle()
+        return Shot(bytes, hash)
+    }
+
+    private fun sameScreen(a: Long, b: Long) = java.lang.Long.bitCount(a xor b) <= 3
+
+    /** اهتزاز قصير يعلم المستخدم بلا ما يغطّي الشاشة بحتى حاجة. */
+    private fun buzz(vararg timings: Long) {
+        runCatching {
+            val v = if (Build.VERSION.SDK_INT >= 31)
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            else @Suppress("DEPRECATION") getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, *timings), -1))
+        }
     }
 
     private suspend fun runCommand(doc: Map<String, String>, cmdId: String) {
